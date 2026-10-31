@@ -24,7 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include "rcl/intra_process.h"
 #include "rcl/publisher.h"
 #include "rcl/type_description_conversions.h"
 #include "rcl/type_hash.h"
@@ -490,11 +489,6 @@ DescribedTypeSubscription::DescribedTypeSubscription(
   type_support_(std::move(type_support)),
   callback_(std::move(callback))
 {
-  if (options.use_intra_process_comm == rclcpp::IntraProcessSetting::Disable) {
-    rcl_subscription_disable_ipc(get_subscription_handle().get());
-  } else {
-    rcl_subscription_set_serialized_ipc(get_subscription_handle().get());
-  }
 }
 
 std::shared_ptr<void> DescribedTypeSubscription::create_message()
