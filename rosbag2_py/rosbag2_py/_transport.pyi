@@ -33,6 +33,11 @@ class PlayOptions:
     exclude_regex_to_filter: str
     exclude_service_events_to_filter: list[str]
     exclude_topics_to_filter: list[str]
+    lockstep_done_topic: str
+    lockstep_gap: float
+    lockstep_probe: float
+    lockstep_timeout: float
+    lockstep_trigger_topic: str
     loop: bool
     message_order: Incomplete
     node_prefix: str
