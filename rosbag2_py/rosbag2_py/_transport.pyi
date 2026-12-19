@@ -132,6 +132,7 @@ class RecordOptions:
     statistics_max_publishing_rate: float
     topic_polling_interval: datetime.timedelta
     topic_qos_profile_overrides: dict
+    topic_throttle_frequencies: dict[str, float]
     topic_types: list[str]
     topics: list[str]
     use_sim_time: bool
