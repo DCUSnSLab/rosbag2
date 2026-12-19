@@ -410,7 +410,6 @@ $ ros2 bag play --send-actions-as-client <bag>
 ```
 Rosbag2 will send recorded goal request, cancel request and result request to action server.  
 For more information, please refer to https://github.com/ros2/rosbag2/blob/rolling/docs/design/rosbag2_record_replay_action.md.
-
 #### Controlling playback via services
 
 The Rosbag2 player provides the following services for remote control, which can be called via `ros2 service` commandline or from your nodes,
@@ -898,3 +897,24 @@ For example, you want a timestamp on the bag directory name, but want a custom p
 $ ros2 bag record -a -o mybag_"$(date +"%Y_%m_%d-%H_%M_%S")"
 ```
 ... creates e.g. mybag_2025_02_21-15_35_35
+
+### Per-topic message ranges when converting bags
+
+An output in a `ros2 bag convert` configuration can select inclusive, zero-based sample indices:
+
+```yaml
+output_bags:
+- uri: selected_samples
+  storage_id: mcap
+  all_topics: true
+  topic_message_ranges:
+    /camera/image_raw: {start: 10, end: 42}
+```
+
+Indices refer to each topic's merged chronological sequence across all input bags, including
+split files. When an input has a start time, the indices count from the first message after it.
+Topics without a range retain all their messages. Missing topics, reversed bounds,
+and indices beyond the topic's message count are rejected before output files are created.
+This selects messages during a sequential scan. C++ callers use the three-argument
+`bag_rewrite` overload with one `TopicMessageRanges` map per output; the existing overload and
+`RecordOptions` layout remain available.
