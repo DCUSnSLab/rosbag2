@@ -656,7 +656,7 @@ RecorderImpl::RecorderImpl(
   }
 
   topic_filter_ = std::make_unique<TopicFilter>(
-    record_options, node->get_node_graph_interface(), true, static_topics_);
+    record_options_, node->get_node_graph_interface(), true, static_topics_);
 
   action_task_runner_.start();
   create_control_services();

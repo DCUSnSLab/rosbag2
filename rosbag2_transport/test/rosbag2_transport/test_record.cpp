@@ -1027,6 +1027,24 @@ TEST_F(RecordIntegrationTestFixture, on_messages_lost_in_transport_updates_stati
   recorder->stop();
 }
 
+TEST_F(RecordIntegrationTestFixture, records_a_topic_given_by_its_relative_name)
+{
+  auto message = get_messages_strings()[1];
+  rosbag2_test_common::PublicationManager pub_manager;
+  pub_manager.setup_publisher("/relative_name_topic", message, 1);
+
+  rosbag2_transport::RecordOptions record_options;
+  record_options.topics = {"relative_name_topic"};
+  record_options.topic_polling_interval = 50ms;
+  auto recorder = std::make_shared<rosbag2_transport::Recorder>(
+    std::move(writer_), storage_options_, record_options);
+  recorder->record();
+  start_async_spin(recorder);
+  auto cleanup_process_handle = rcpputils::make_scope_exit([&]() {stop_spinning();});
+
+  EXPECT_TRUE(pub_manager.wait_for_matched("/relative_name_topic"));
+}
+
 TEST_F(RecordIntegrationTestFixture, topic_throttle_frequency_drops_messages_at_subscription)
 {
   auto string_message = get_messages_strings()[1];
