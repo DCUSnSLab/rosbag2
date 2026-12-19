@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <sstream>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -47,6 +48,19 @@ namespace
 std::string strip_parent_path(const std::string & relative_path)
 {
   return fs::path(relative_path).filename().generic_string();
+}
+
+uint64_t bag_size(const std::string & base_folder, const std::vector<std::string> & files)
+{
+  uint64_t size = 0;
+  for (const auto & file : files) {
+    std::error_code ec;
+    const auto file_size = fs::file_size(fs::path(base_folder) / file, ec);
+    if (!ec) {
+      size += file_size;
+    }
+  }
+  return size;
 }
 }  // namespace
 
@@ -194,7 +208,7 @@ void SequentialWriter::open(
     auto const & md = topic_names_to_message_definitions_[topic_name];
     storage_->create_topic(topic_metadata, md);
   }
-  storage_->update_metadata(metadata_);
+  update_current_storage_metadata();
   next_file_index_ = 1;  // First file is 0, next will be 1
   is_open_ = true;
 }
@@ -208,9 +222,11 @@ void SequentialWriter::flush_cache_update_metadata_and_close_storage()
   }
   finalize_metadata();
   if (storage_) {
-    storage_->update_metadata(metadata_);
+    update_current_storage_metadata();
     storage_.reset();  // Destroy storage before calling WRITE_SPLIT callback to make sure that
     // bag file was closed before callback call.
+    // Closing the storage writes its index, so the last file is measured again.
+    metadata_.bag_size = bag_size(base_folder_, metadata_.relative_file_paths);
   }
 }
 
@@ -378,7 +394,7 @@ void SequentialWriter::switch_to_next_storage()
   }
 
   finalize_metadata();
-  storage_->update_metadata(metadata_);
+  update_current_storage_metadata();
 
   // Check for overflow: if next_file_index_ is 0, we've wrapped around (very unlikely but possible)
   if (next_file_index_ == 0) {
@@ -413,7 +429,7 @@ void SequentialWriter::switch_to_next_storage()
   delete_oldest_files_if_needed();
 
   finalize_metadata();
-  storage_->update_metadata(metadata_);
+  update_current_storage_metadata();
   {
     // Re-register all topics since we rolled-over to a new bagfile.
     std::lock_guard<std::mutex> lock(topics_info_mutex_);
@@ -724,15 +740,7 @@ bool SequentialWriter::message_within_accepted_time_range(
 
 void SequentialWriter::finalize_metadata()
 {
-  metadata_.bag_size = 0;
-
-  for (const auto & path : metadata_.relative_file_paths) {
-    const auto bag_path = fs::path{path};
-
-    if (fs::exists(bag_path)) {
-      metadata_.bag_size += fs::file_size(bag_path);
-    }
-  }
+  metadata_.bag_size = bag_size(base_folder_, metadata_.relative_file_paths);
 
   metadata_.topics_with_message_count.clear();
   metadata_.topics_with_message_count.reserve(topics_names_to_info_.size());
@@ -749,6 +757,36 @@ void SequentialWriter::finalize_metadata()
         converter_->get_output_serialization_format();
     }
   }
+}
+
+void SequentialWriter::update_current_storage_metadata()
+{
+  // Construct the bounded copy directly, without copying the growing file-history vectors.
+  rosbag2_storage::BagMetadata current_metadata{
+    metadata_.version,
+    metadata_.bag_size,
+    metadata_.storage_identifier,
+    {metadata_.relative_file_paths.back()},
+    {metadata_.files.back()},
+    metadata_.duration,
+    metadata_.starting_time,
+    0,
+    {},
+    metadata_.compression_format,
+    metadata_.compression_mode,
+    metadata_.custom_data,
+    metadata_.ros_distro
+  };
+  current_metadata.topics_with_message_count.reserve(topics_names_to_info_.size());
+  for (const auto & topic : topics_names_to_info_) {
+    current_metadata.topics_with_message_count.push_back(topic.second);
+    current_metadata.message_count += topic.second.message_count;
+    if (converter_) {
+      current_metadata.topics_with_message_count.back().topic_metadata.serialization_format =
+        converter_->get_output_serialization_format();
+    }
+  }
+  storage_->update_metadata(current_metadata);
 }
 
 void SequentialWriter::write_messages(
