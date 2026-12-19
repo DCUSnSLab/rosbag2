@@ -27,6 +27,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/create_generic_client.hpp"
+#include "rcpputils/scope_exit.hpp"
 #include "rcpputils/unique_lock.hpp"
 #include "rcutils/time.h"
 
@@ -1756,7 +1757,11 @@ bool PlayerImpl::publish_message_by_player_publisher(
 
   if (!pre_callbacks_failed) {
     try {
-      player_publisher->publish(rclcpp::SerializedMessage(*message->serialized_data));
+      auto serialized_data = *message->serialized_data;
+      rclcpp::SerializedMessage serialized_message(std::move(serialized_data));
+      // Publishing is synchronous; the bag message retains ownership of the buffer.
+      RCPPUTILS_SCOPE_EXIT(serialized_message.release_rcl_serialized_message());
+      player_publisher->publish(serialized_message);
       message_published = true;
     } catch (const std::exception & e) {
       RCLCPP_ERROR_STREAM(owner_->get_logger(),

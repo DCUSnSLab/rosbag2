@@ -105,6 +105,8 @@ if(BUILD_TESTING)
     rosbag2_storage::rosbag2_storage
     rosbag2_test_common::rosbag2_test_common
     std_msgs::std_msgs
+    yaml-cpp::yaml-cpp
+    mcap_vendor::mcap
   )
   target_compile_definitions(test_mcap_storage PRIVATE ${MCAP_COMPILE_DEFS})
 

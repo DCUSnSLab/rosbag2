@@ -24,7 +24,9 @@
 #include <mcap/mcap.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -80,6 +82,88 @@ struct McapWriterOptions : mcap::McapWriterOptions
       : mcap::McapWriterOptions("ros2")
   {
   }
+
+  bool chunkByTopic = false;
+  uint64_t chunkByTopicMaxDelayMs = 1000;
+};
+
+struct SharedMessage
+{
+  struct Buffer
+  {
+    std::shared_ptr<const void> owner;
+    size_t size;
+  };
+
+  struct Buffers
+  {
+    std::mutex mutex;
+    std::unordered_map<void *, Buffer> entries;
+  };
+
+  static Buffers & buffers()
+  {
+    static Buffers instance;
+    return instance;
+  }
+
+  explicit SharedMessage(const mcap::Message & message)
+      : data{reinterpret_cast<uint8_t *>(const_cast<std::byte *>(message.data)),
+             message.dataSize,
+             message.dataSize,
+             {allocate, deallocate, reallocate, zero_allocate, nullptr}}
+  {
+    auto & registry = buffers();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.entries.emplace(data.buffer, Buffer{message.dataOwner, message.dataSize});
+  }
+
+  ~SharedMessage()
+  {
+    auto ret = rcutils_uint8_array_fini(&data);
+    if (ret != RCUTILS_RET_OK) {
+      RCUTILS_LOG_ERROR("Failed to finalize shared serialized message");
+    }
+  }
+
+  static void * allocate(size_t size, void *)
+  {
+    return std::malloc(size);
+  }
+
+  static void deallocate(void * pointer, void *)
+  {
+    auto & registry = buffers();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    if (registry.entries.erase(pointer) == 0) {
+      std::free(pointer);
+    }
+  }
+
+  static void * reallocate(void * pointer, size_t size, void *)
+  {
+    auto & registry = buffers();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto it = registry.entries.find(pointer);
+    if (it == registry.entries.end()) {
+      return std::realloc(pointer, size);
+    }
+    // The allocator can outlive the bag message when copied by rclcpp.
+    auto buffer = std::malloc(size);
+    if (buffer == nullptr) {
+      return nullptr;
+    }
+    std::memcpy(buffer, pointer, std::min(size, it->second.size));
+    registry.entries.erase(it);
+    return buffer;
+  }
+
+  static void * zero_allocate(size_t count, size_t size, void *)
+  {
+    return std::calloc(count, size);
+  }
+
+  rcutils_uint8_array_t data;
 };
 }  // namespace
 
@@ -132,6 +216,8 @@ struct convert<McapWriterOptions>
     optional_assign<bool>(node, "noChunkIndex", o.noChunkIndex);
     optional_assign<bool>(node, "noStatistics", o.noStatistics);
     optional_assign<bool>(node, "noSummaryOffsets", o.noSummaryOffsets);
+    optional_assign<bool>(node, "chunkByTopic", o.chunkByTopic);
+    optional_assign<uint64_t>(node, "chunkByTopicMaxDelayMs", o.chunkByTopicMaxDelayMs);
     return true;
   }
 };
@@ -217,6 +303,27 @@ public:
 private:
   void read_metadata();
   bool write_lock_free(std::shared_ptr<const rosbag2_storage::SerializedBagMessage> msg);
+  bool write_to_channel(mcap::ChannelId channel_id, uint32_t sequence,
+                        rcutils_time_point_value_t log_time,
+                        rcutils_time_point_value_t publish_time, const uint8_t * data, size_t size);
+
+  struct BufferedMessage
+  {
+    uint32_t sequence;
+    rcutils_time_point_value_t log_time;
+    rcutils_time_point_value_t publish_time;
+    std::vector<uint8_t> data;
+  };
+  struct TopicChunk
+  {
+    std::vector<BufferedMessage> messages;
+    uint64_t size = 0;
+    rcutils_time_point_value_t first_time = 0;
+  };
+  bool buffer_message(mcap::ChannelId channel_id,
+                      const rosbag2_storage::SerializedBagMessage & msg);
+  bool flush_topic_chunk(mcap::ChannelId channel_id, TopicChunk & chunk);
+  bool flush_topic_chunks(rcutils_time_point_value_t older_than);
   void open_impl(const std::string & uri, const std::string & preset_profile,
                  rosbag2_storage::storage_interfaces::IOFlag io_flag,
                  const std::string & storage_config_uri);
@@ -277,6 +384,12 @@ private:
   std::unique_ptr<mcap::LinearMessageView::Iterator> linear_iterator_;
 
   std::unique_ptr<mcap::McapWriter> mcap_writer_;
+  bool chunk_by_topic_ = false;
+  uint64_t chunk_size_ = 0;
+  rcutils_duration_value_t chunk_max_delay_ = 0;
+  rcutils_time_point_value_t oldest_buffered_time_ =
+    std::numeric_limits<rcutils_time_point_value_t>::max();
+  std::unordered_map<mcap::ChannelId, TopicChunk> topic_chunks_;
 
   bool has_read_summary_ = false;
   rcutils_time_point_value_t last_read_time_point_ = 0;
@@ -299,6 +412,13 @@ MCAPStorage::~MCAPStorage()
     input_->close();
   }
   if (mcap_writer_) {
+    try {
+      if (!flush_topic_chunks(std::numeric_limits<rcutils_time_point_value_t>::max())) {
+        RCUTILS_LOG_ERROR_NAMED(LOG_NAME, "Failed to write buffered topic chunks");
+      }
+    } catch (const std::exception & e) {
+      RCUTILS_LOG_ERROR_NAMED(LOG_NAME, "Failed to write buffered topic chunks: %s", e.what());
+    }
     mcap_writer_->close();
   }
 }
@@ -388,6 +508,10 @@ void MCAPStorage::open_impl(const std::string & uri, const std::string & preset_
       if (!status.ok()) {
         throw std::runtime_error(status.message);
       }
+      chunk_by_topic_ = options.chunkByTopic && !options.noChunking;
+      chunk_size_ = options.chunkSize;
+      chunk_max_delay_ =
+        static_cast<rcutils_duration_value_t>(options.chunkByTopicMaxDelayMs) * 1000000;
       break;
     }
   }
@@ -540,8 +664,14 @@ bool MCAPStorage::read_and_enqueue_message()
   msg->recv_timestamp = rcutils_time_point_value_t(messageView.message.logTime);
   msg->send_timestamp = rcutils_time_point_value_t(messageView.message.publishTime);
   msg->topic_name = messageView.channel->topic;
-  msg->serialized_data = rosbag2_storage::make_serialized_message(messageView.message.data,
-                                                                  messageView.message.dataSize);
+  if (messageView.message.dataOwner) {
+    auto shared_message = std::make_shared<SharedMessage>(messageView.message);
+    msg->serialized_data =
+      std::shared_ptr<rcutils_uint8_array_t>(shared_message, &shared_message->data);
+  } else {
+    msg->serialized_data = rosbag2_storage::make_serialized_message(messageView.message.data,
+                                                                    messageView.message.dataSize);
+  }
 
   // enqueue this message to be used
   next_ = msg;
@@ -903,23 +1033,16 @@ bool MCAPStorage::write_lock_free(std::shared_ptr<const rosbag2_storage::Seriali
     throw std::runtime_error{"Channel reference not found for topic: \"" + msg->topic_name + "\""};
   }
 
-  mcap::Message mcap_msg;
-  mcap_msg.channelId = channel_it->second;
-  mcap_msg.sequence = msg->sequence_number;
   if (msg->recv_timestamp < 0) {
     RCUTILS_LOG_WARN_NAMED(LOG_NAME, "Invalid message timestamp %ld", msg->recv_timestamp);
   }
-  mcap_msg.logTime = mcap::Timestamp(msg->recv_timestamp);
-  mcap_msg.publishTime = mcap::Timestamp(msg->send_timestamp);
-  mcap_msg.dataSize = msg->serialized_data->buffer_length;
-  mcap_msg.data = reinterpret_cast<const std::byte *>(msg->serialized_data->buffer);
-  const auto status = mcap_writer_->write(mcap_msg);
-  if (!status.ok()) {
-    RCUTILS_LOG_DEBUG_NAMED(LOG_NAME,
-                            "Message on topic '%s' of size %zu bytes failed to write to MCAP file:"
-                            " %s",
-                            msg->topic_name.c_str(), msg->serialized_data->buffer_length,
-                            status.message.c_str());
+  const auto message_time = time_point(std::chrono::nanoseconds(msg->recv_timestamp));
+  const bool written = chunk_by_topic_ ? buffer_message(channel_it->second, *msg)
+                                       : write_to_channel(channel_it->second, msg->sequence_number,
+                                                          msg->recv_timestamp, msg->send_timestamp,
+                                                          msg->serialized_data->buffer,
+                                                          msg->serialized_data->buffer_length);
+  if (!written) {
     return false;
   }
 
@@ -929,9 +1052,101 @@ bool MCAPStorage::write_lock_free(std::shared_ptr<const rosbag2_storage::Seriali
   // Increment global message count
   metadata_.message_count++;
   // Determine recording duration
-  const auto message_time = time_point(std::chrono::nanoseconds(msg->recv_timestamp));
   metadata_.duration = std::max(metadata_.duration, message_time - metadata_.starting_time);
   return true;
+}
+
+bool MCAPStorage::write_to_channel(mcap::ChannelId channel_id, uint32_t sequence,
+                                   rcutils_time_point_value_t log_time,
+                                   rcutils_time_point_value_t publish_time, const uint8_t * data,
+                                   size_t size)
+{
+  mcap::Message mcap_msg;
+  mcap_msg.channelId = channel_id;
+  mcap_msg.sequence = sequence;
+  mcap_msg.logTime = mcap::Timestamp(log_time);
+  mcap_msg.publishTime = mcap::Timestamp(publish_time);
+  mcap_msg.dataSize = size;
+  mcap_msg.data = reinterpret_cast<const std::byte *>(data);
+  const auto status = mcap_writer_->write(mcap_msg);
+  if (!status.ok()) {
+    RCUTILS_LOG_DEBUG_NAMED(
+      LOG_NAME, "Message of channel %u of size %zu bytes failed to write to MCAP file: %s",
+      static_cast<unsigned>(channel_id), size, status.message.c_str());
+    return false;
+  }
+  return true;
+}
+
+// Each topic fills its own chunk, so a reader of one topic skips the chunks of the others.
+// The buffered messages are written when their chunk is full, when the topic's oldest buffered
+// message is older than the max delay in log time, or on close. Buffered messages are copies:
+// a message may share its buffer with others, as a read chunk does.
+// A message that fills a chunk alone is written without buffering.
+bool MCAPStorage::buffer_message(mcap::ChannelId channel_id,
+                                 const rosbag2_storage::SerializedBagMessage & msg)
+{
+  constexpr uint64_t message_record_overhead = 9 + 2 + 4 + 8 + 8;
+  const auto time = msg.recv_timestamp;
+  bool written = true;
+  if (oldest_buffered_time_ <= time - chunk_max_delay_) {
+    written = flush_topic_chunks(time - chunk_max_delay_);
+  }
+  auto & chunk = topic_chunks_[channel_id];
+  const auto & data = *msg.serialized_data;
+  if (message_record_overhead + data.buffer_length >= chunk_size_) {
+    written = flush_topic_chunk(channel_id, chunk) && written;
+    written = write_to_channel(channel_id, msg.sequence_number, time, msg.send_timestamp,
+                               data.buffer, data.buffer_length) &&
+              written;
+    mcap_writer_->closeLastChunk();
+    return written;
+  }
+  if (chunk.messages.empty()) {
+    chunk.first_time = time;
+    oldest_buffered_time_ = std::min(oldest_buffered_time_, time);
+  }
+  chunk.size += message_record_overhead + data.buffer_length;
+  chunk.messages.push_back({msg.sequence_number, time, msg.send_timestamp,
+                            std::vector<uint8_t>(data.buffer, data.buffer + data.buffer_length)});
+  if (chunk.size >= chunk_size_) {
+    written = flush_topic_chunk(channel_id, chunk) && written;
+  }
+  return written;
+}
+
+bool MCAPStorage::flush_topic_chunk(mcap::ChannelId channel_id, TopicChunk & chunk)
+{
+  if (chunk.messages.empty()) {
+    return true;
+  }
+  bool written = true;
+  for (const auto & msg : chunk.messages) {
+    written = write_to_channel(channel_id, msg.sequence, msg.log_time, msg.publish_time,
+                               msg.data.data(), msg.data.size()) &&
+              written;
+  }
+  mcap_writer_->closeLastChunk();
+  chunk.messages.clear();
+  chunk.size = 0;
+  return written;
+}
+
+bool MCAPStorage::flush_topic_chunks(rcutils_time_point_value_t older_than)
+{
+  bool written = true;
+  oldest_buffered_time_ = std::numeric_limits<rcutils_time_point_value_t>::max();
+  for (auto & [channel_id, chunk] : topic_chunks_) {
+    if (chunk.messages.empty()) {
+      continue;
+    }
+    if (chunk.first_time <= older_than) {
+      written = flush_topic_chunk(channel_id, chunk) && written;
+    } else {
+      oldest_buffered_time_ = std::min(oldest_buffered_time_, chunk.first_time);
+    }
+  }
+  return written;
 }
 
 void MCAPStorage::create_topic(const rosbag2_storage::TopicMetadata & topic,
