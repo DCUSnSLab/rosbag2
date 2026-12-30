@@ -16,6 +16,9 @@
 
 
 #include <atomic>
+#include <filesystem>
+#include <future>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -193,6 +196,80 @@ TEST_F(RecordIntegrationTestFixture, records_a_type_that_is_not_installed_from_i
   rosbag2_transport::DescribedTypeSupport recorded_type(
     type, definition.encoded_message_definition);
   EXPECT_EQ(rosbag2_transport::type_hash_to_string(recorded_type.computed_type_hash()), hash);
+}
+
+namespace
+{
+
+class DelayedTopicWriter : public MockSequentialWriter
+{
+public:
+  DelayedTopicWriter(
+    const std::string & delayed_topic, std::promise<void> & entered, std::future<void> resume)
+  : delayed_topic_(delayed_topic), entered_(entered), resume_(std::move(resume))
+  {}
+
+  void create_topic(const rosbag2_storage::TopicMetadata & topic) override
+  {
+    if (topic.name == delayed_topic_) {
+      entered_.set_value();
+      resume_.wait();
+    }
+    MockSequentialWriter::create_topic(topic);
+  }
+
+private:
+  const std::string delayed_topic_;
+  std::promise<void> & entered_;
+  std::future<void> resume_;
+};
+
+}  // namespace
+
+TEST_F(RecordIntegrationTestFixture, stop_waits_for_topic_discovery_before_clearing_subscriptions)
+{
+  const std::string existing_topic = "/stop_discovery_existing";
+  const std::string late_topic = "/stop_discovery_late";
+  std::promise<void> entered_create_topic;
+  auto entered = entered_create_topic.get_future();
+  std::promise<void> resume_create_topic;
+
+  rosbag2_test_common::PublicationManager pub_manager;
+  auto message = get_messages_strings()[0];
+  pub_manager.setup_publisher(existing_topic, message, 1);
+
+  rosbag2_transport::RecordOptions record_options;
+  record_options.topics = {existing_topic, late_topic};
+  record_options.rmw_serialization_format = "rmw_format";
+  record_options.topic_polling_interval = 10ms;
+  record_options.disable_keyboard_controls = true;
+
+  auto recorder = std::make_shared<rosbag2_transport::Recorder>(
+    std::make_shared<rosbag2_cpp::Writer>(
+      std::make_unique<DelayedTopicWriter>(
+        late_topic, entered_create_topic, resume_create_topic.get_future())),
+    storage_options_, record_options);
+
+  std::future<void> stopping;
+  {
+    // Release the worker before joining or destroying the recorder, including on assertion failure.
+    auto release = rcpputils::make_scope_exit([&]() {resume_create_topic.set_value();});
+    recorder->record();
+    ASSERT_TRUE(pub_manager.wait_for_matched(existing_topic.c_str()));
+
+    pub_manager.setup_publisher(late_topic, message, 1);
+    ASSERT_EQ(entered.wait_for(5s), std::future_status::ready);
+    stopping = std::async(std::launch::async, [&]() {recorder->stop();});
+    ASSERT_TRUE(rosbag2_test_common::wait_until_condition(
+        [&]() {return !recorder->is_discovery_running();}, 5s));
+
+    // The old stop path cleared subscriptions after its discovery timeout, before writer close
+    // could acquire the lock still held by create_topic().
+    EXPECT_FALSE(rosbag2_test_common::wait_until_condition(
+        [&]() {return recorder->subscriptions().empty();}, 1s));
+  }
+  stopping.get();
+  EXPECT_THAT(recorder->subscriptions(), IsEmpty());
 }
 
 TEST_F(RecordIntegrationTestFixture, can_record_again_after_stop)
